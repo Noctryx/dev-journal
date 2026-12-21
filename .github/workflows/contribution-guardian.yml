@@ -1,0 +1,211 @@
+name: Contribution Guardian Backup
+on:
+  schedule:
+    - cron: '30 16 * * *' # 22:00 IST
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check generator and contribution status without creating a commit
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: contribution-guardian
+  cancel-in-progress: false
+jobs:
+  guardian:
+    if: github.repository == 'Noctryx/dev-journal'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check GitHub activity and generate a verified practice exercise
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import datetime as dt
+          import hashlib
+          import json
+          import math
+          import os
+          import random
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from collections import deque
+          
+          OWNER = "Noctryx"
+          REPO = "Noctryx/dev-journal"
+          BRANCH = "main"
+          EMAIL = "222866358+Noctryx@users.noreply.github.com"
+          IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+          NOW = dt.datetime.now(IST)
+          DAY = NOW.date().isoformat()
+          START = NOW.replace(hour=0, minute=0, second=0, microsecond=0)
+          DRY = os.environ.get("DRY_RUN", "false").lower() == "true"
+          TOKEN = os.environ["GH_TOKEN"]
+          BASE = "https://api.github.com"
+          
+          def api(path, method="GET", body=None, missing_ok=False):
+              req = urllib.request.Request(BASE + path, data=None if body is None else json.dumps(body).encode(),
+                  method=method, headers={"Authorization": "Bearer " + TOKEN,
+                      "Accept": "application/vnd.github+json", "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Noctryx-dev-journal-guardian"})
+              try:
+                  with urllib.request.urlopen(req, timeout=25) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as exc:
+                  if missing_ok and exc.code == 404:
+                      return None
+                  raise RuntimeError(f"GitHub API {method} {path.split('?')[0]} returned HTTP {exc.code}") from None
+          
+          def contribution_count():
+              query = """query($login:String!, $from:DateTime!, $to:DateTime!) {
+                user(login:$login) { contributionsCollection(from:$from,to:$to) {
+                  contributionCalendar { weeks { contributionDays { date contributionCount } } }
+                } }
+              }"""
+              utc = lambda t: t.astimezone(dt.timezone.utc).isoformat()
+              data = api("/graphql", "POST", {"query": query, "variables": {
+                  "login": OWNER, "from": utc(START), "to": utc(NOW)}})
+              if data.get("errors") or not data.get("data", {}).get("user"):
+                  raise RuntimeError("Live contribution calendar is unavailable; no commit will be made.")
+              days = data["data"]["user"]["contributionsCollection"]["contributionCalendar"]["weeks"]
+              today = [day["contributionCount"] for week in days for day in week["contributionDays"] if day["date"] == DAY]
+              if len(today) != 1 or not isinstance(today[0], int) or today[0] < 0:
+                  raise RuntimeError("Today's visible contribution count could not be established.")
+              return today[0]
+          
+          def generate_entry():
+              # Reproducible, original practice cases; not a claim of personal work.
+              rng = random.Random(int.from_bytes(hashlib.sha256(DAY.encode()).digest()[:8], "big"))
+              topic_id = NOW.date().toordinal() % 6
+              if topic_id == 0:
+                  topic = "Prefix sums"
+                  a = [rng.randint(-20, 30) for _ in range(10)]
+                  l, r = sorted(rng.sample(range(len(a)), 2))
+                  p = [0]
+                  for v in a: p.append(p[-1] + v)
+                  expected = p[r+1] - p[l]
+                  assert expected == sum(a[l:r+1])
+                  explanation = "Store cumulative sums with an initial zero; an inclusive range [l, r] is P[r+1] - P[l]. Preprocess in O(n), answer each query in O(1)."
+                  case = f"Array: {a}\nInclusive range: [{l}, {r}]\nExpected sum: {expected}"
+                  pitfall = "Mixing inclusive and exclusive right endpoints."
+                  task = "Implement in C++ using long long, then test a single element and the entire array."
+              elif topic_id == 1:
+                  topic = "Binary search lower bound"
+                  a = sorted(rng.randint(-12, 25) for _ in range(12))
+                  x = rng.randint(-15, 30)
+                  lo, hi = 0, len(a)
+                  while lo < hi:
+                      mid = (lo + hi) // 2
+                      if a[mid] < x: lo = mid + 1
+                      else: hi = mid
+                  assert lo == next((i for i, v in enumerate(a) if v >= x), len(a))
+                  explanation = "Maintain a half-open interval [lo, hi) containing the first position with value >= target. Each step halves the search space."
+                  case = f"Sorted array: {a}\nTarget: {x}\nExpected insertion index: {lo}"
+                  pitfall = "Returning immediately on equality can miss the first duplicate."
+                  task = "Implement lower_bound from scratch and compare against std::lower_bound."
+              elif topic_id == 2:
+                  topic = "Fixed-size sliding window"
+                  a = [rng.randint(-25, 30) for _ in range(12)]
+                  k = rng.randint(2, 6)
+                  total = sum(a[:k]); best = total
+                  for i in range(k, len(a)):
+                      total += a[i] - a[i-k]
+                      best = max(best, total)
+                  assert best == max(sum(a[i:i+k]) for i in range(len(a)-k+1))
+                  explanation = "Update a fixed-size window by adding the arriving element and subtracting the departing one. This is O(n) rather than O(nk)."
+                  case = f"Array: {a}\nWindow size: {k}\nMaximum window sum: {best}"
+                  pitfall = "Initializing the maximum to zero fails on all-negative arrays."
+                  task = "Extend the implementation to return the earliest starting index of the maximum window."
+              elif topic_id == 3:
+                  topic = "Breadth-first search on an unweighted graph"
+                  n = 8
+                  adj = [set() for _ in range(n)]
+                  edges = sorted({tuple(sorted(rng.sample(range(n), 2))) for _ in range(13)})
+                  for u, v in edges: adj[u].add(v); adj[v].add(u)
+                  s = rng.randrange(n)
+                  dist = [-1]*n; dist[s] = 0; q = deque([s])
+                  while q:
+                      u = q.popleft()
+                      for v in sorted(adj[u]):
+                          if dist[v] == -1: dist[v] = dist[u]+1; q.append(v)
+                  ref = [float("inf")]*n; ref[s] = 0
+                  for _ in range(n-1):
+                      for u,v in edges:
+                          ref[u] = min(ref[u],ref[v]+1); ref[v] = min(ref[v],ref[u]+1)
+                  assert dist == [-1 if math.isinf(v) else v for v in ref]
+                  explanation = "A FIFO queue visits vertices in increasing distance from a source. Mark a vertex as discovered when enqueuing it; complexity is O(V+E)."
+                  case = f"Vertices: 0..{n-1}\nUndirected edges: {edges}\nSource: {s}\nDistances (-1 means unreachable): {dist}"
+                  pitfall = "Marking visited only when dequeuing may enqueue duplicates."
+                  task = "Implement BFS in C++ and reconstruct one shortest path using a parent array."
+              elif topic_id == 4:
+                  topic = "Euclidean greatest common divisor"
+                  a, b = rng.randint(30, 100)*rng.randint(2, 12), rng.randint(30, 100)*rng.randint(2, 12)
+                  x,y=a,b; steps=[]
+                  while y: steps.append((x,y,x%y)); x,y=y,x%y
+                  assert x == math.gcd(a,b)
+                  explanation = "gcd(a,b) = gcd(b,a mod b), ending when b=0. Each step reduces the second argument."
+                  case = f"Inputs: {a}, {b}\nSteps (a, b, remainder): {steps}\nExpected gcd: {x}"
+                  pitfall = "Taking a remainder when b is zero."
+                  task = "Implement the iterative version, then use it to compute LCM without multiplying before division."
+              else:
+                  topic = "Hash-map pair sum"
+                  a = [rng.randint(-15, 20) for _ in range(12)]
+                  i,j = rng.sample(range(len(a)),2); target=a[i]+a[j]
+                  seen={}; result=None
+                  for j,v in enumerate(a):
+                      if target-v in seen: result=(seen[target-v],j); break
+                      seen.setdefault(v,j)
+                  assert result and result[0] != result[1] and sum(a[i] for i in result) == target
+                  explanation = "For each element x, look for target-x among earlier indices before inserting x. This avoids reusing an element and is O(n) expected time."
+                  case = f"Array: {a}\nTarget: {target}\nOne valid zero-based pair: {result}"
+                  pitfall = "Inserting the current element before checking can incorrectly reuse its index."
+                  task = "Implement with unordered_map; then try an input with duplicate values."
+              markdown = f"# {DAY} — {topic}\n\n**Automated practice exercise — AI-authored template, review pending.**\n\nThis reproducible exercise was generated and checked by a scheduled program, not completed by the repository owner.\n\n## Concept\n\n{explanation}\n\n## Worked test case\n\n```text\n{case}\n```\n\nThe expected result was checked against a reference computation.\n\n## Common pitfall\n\n{pitfall}\n\n## Practice task\n\n{task}\n"
+              return topic, markdown
+          
+          def main():
+              if os.environ.get("GITHUB_REPOSITORY", "").lower() != REPO.lower():
+                  raise RuntimeError("Repository mismatch")
+              topic, content = generate_entry()
+              print(f"Practice generator self-check passed: {topic}")
+              path = f"/repos/{REPO}/contents/entries/{DAY}.md"
+              ref = "?ref=" + BRANCH
+              if api(path + ref, missing_ok=True) is not None:
+                  print("Skipped: journal entry already exists.")
+                  return
+              count = contribution_count()
+              print(f"Visible contributions on {DAY}: {count}")
+              if count > 0:
+                  print("Skipped: existing contribution.")
+                  return
+              # Catch this repository's commits even if the contribution graph is delayed.
+              since = urllib.parse.quote(START.astimezone(dt.timezone.utc).isoformat())
+              commits = api(f"/repos/{REPO}/commits?sha={BRANCH}&since={since}&per_page=1")
+              if commits:
+                  print("Skipped: journal already changed today.")
+                  return
+              if DRY:
+                  print("Dry run: would write a verified practice exercise; no write performed.")
+                  return
+              if api(path + ref, missing_ok=True) is not None:
+                  print("Skipped: another writer created today's entry.")
+                  return
+              # No overwrite: the REST API requires a blob SHA for replacing an existing file.
+              result = api(path, "PUT", {"message": f"docs(automation): {topic} practice ({DAY})",
+                  "content": base64.b64encode(content.encode()).decode(), "branch": BRANCH,
+                  "author": {"name": "Noctryx (automated journal)", "email": EMAIL}})
+              sha = result["commit"]["sha"]
+              commit = api(f"/repos/{REPO}/commits/{sha}")
+              if (commit.get("author") or {}).get("login", "").lower() != OWNER.lower():
+                  raise RuntimeError(f"Commit created ({sha}), but Noctryx attribution was not verified.")
+              print(f"Created and checked: https://github.com/{REPO}/commit/{sha}")
+          
+          if __name__ == "__main__":
+              main()
+          PY
