@@ -2,6 +2,10 @@ name: Contribution Guardian Backup
 on:
   schedule:
     - cron: '30 16 * * *' # 22:00 IST
+  # Validate workflow edits automatically without writing a journal entry.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/contribution-guardian.yml']
   workflow_dispatch:
     inputs:
       dry_run:
@@ -22,7 +26,7 @@ jobs:
       - name: Check GitHub activity and generate a verified practice exercise
         env:
           GH_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          DRY_RUN: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         run: |
           python3 - <<'PY'
           import base64
@@ -68,16 +72,28 @@ jobs:
                   contributionCalendar { weeks { contributionDays { date contributionCount } } }
                 } }
               }"""
-              utc = lambda t: t.astimezone(dt.timezone.utc).isoformat()
+              utc_now = NOW.astimezone(dt.timezone.utc)
+              # Calendar dates are not inferred from a narrow IST timestamp window.
+              # Include a full week of UTC history to obtain an explicit row for DAY.
+              utc_start = utc_now.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=7)
+              print(f"Checking calendar date {DAY}; UTC window {utc_start.isoformat()} to {utc_now.isoformat()}")
               data = api("/graphql", "POST", {"query": query, "variables": {
-                  "login": OWNER, "from": utc(START), "to": utc(NOW)}})
+                  "login": OWNER, "from": utc_start.isoformat(), "to": utc_now.isoformat()}})
               if data.get("errors") or not data.get("data", {}).get("user"):
+                  print(f"Calendar query unavailable (GraphQL error count: {len(data.get('errors') or [])}).")
                   raise RuntimeError("Live contribution calendar is unavailable; no commit will be made.")
-              days = data["data"]["user"]["contributionsCollection"]["contributionCalendar"]["weeks"]
-              today = [day["contributionCount"] for week in days for day in week["contributionDays"] if day["date"] == DAY]
-              if len(today) != 1 or not isinstance(today[0], int) or today[0] < 0:
-                  raise RuntimeError("Today's visible contribution count could not be established.")
+              weeks = data["data"]["user"]["contributionsCollection"]["contributionCalendar"]["weeks"]
+              days = [day for week in weeks for day in week["contributionDays"]]
+              print("Returned calendar dates:", ", ".join(sorted({str(day.get("date")) for day in days})))
+              today = [day.get("contributionCount") for day in days if day.get("date") == DAY]
+              if len(today) != 1 or type(today[0]) is not int or today[0] < 0:
+                  raise RuntimeError(f"Calendar returned {len(today)} valid-date candidates for {DAY}; no commit will be made.")
               return today[0]
+          
+          def allowed_execution_window():
+              # Scheduled jobs can be delayed past midnight. Never create an entry early
+              # in the next day or backdate a commit. Manual dry runs may inspect any time.
+              return NOW.hour >= 22 and NOW.astimezone(dt.timezone.utc).date() == NOW.date()
           
           def generate_entry():
               # Reproducible, original practice cases; not a claim of personal work.
@@ -172,14 +188,22 @@ jobs:
           def main():
               if os.environ.get("GITHUB_REPOSITORY", "").lower() != REPO.lower():
                   raise RuntimeError("Repository mismatch")
+              print(f"Execution: {os.environ.get('GITHUB_EVENT_NAME', 'unknown')}; IST {NOW.isoformat()}; dry run={DRY}")
+              if not DRY and not allowed_execution_window():
+                  print("Skipped: execution is outside the 22:00–23:59 IST backup window; no backdated or premature commit.")
+                  return
               topic, content = generate_entry()
               print(f"Practice generator self-check passed: {topic}")
               path = f"/repos/{REPO}/contents/entries/{DAY}.md"
               ref = "?ref=" + BRANCH
-              if api(path + ref, missing_ok=True) is not None:
+              entry_exists = api(path + ref, missing_ok=True) is not None
+              if entry_exists and not DRY:
                   print("Skipped: journal entry already exists.")
                   return
               count = contribution_count()
+              if entry_exists:
+                  print("Dry run: journal entry already exists; calendar check succeeded.")
+                  return
               print(f"Visible contributions on {DAY}: {count}")
               if count > 0:
                   print("Skipped: existing contribution.")
